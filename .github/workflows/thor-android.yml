@@ -7,7 +7,7 @@ name: Thor Android arm64
 on:
   workflow_dispatch:
   push:
-    branches: [thor-gamepad]
+    branches: [thor-pad-test-20261222]
     paths-ignore: ["**.md"]
 
 concurrency:
@@ -19,23 +19,22 @@ env:
   CARGO_NDK_VERSION: "3.1.2"
   LLVM_VERSION: "15.0.6"
   ANDROID_FLUTTER_VERSION: "3.24.5"
-  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_BINARY_SOURCES: "clear"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VERSION: "1.5.3"
   NDK_VERSION: "r28c"
 
 jobs:
-  generate-bridge:
-    uses: ./.github/workflows/bridge.yml
-
   build-android-arm64:
-    needs: [generate-bridge]
+    if: github.repository == 'KGBot88/rustdesk' && github.ref == 'refs/heads/thor-pad-test-20261222'
     name: build RustDesk Pad apk (arm64)
     runs-on: ubuntu-24.04
-    env:
-      ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+    permissions:
+      contents: write
     steps:
       - name: Require signing secrets
+        env:
+          ANDROID_SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
         run: |
           if [ -z "$ANDROID_SIGNING_KEY" ]; then
             echo "::error::ANDROID_SIGNING_KEY secret missing - run set_github_secrets.py first"
@@ -52,13 +51,6 @@ jobs:
           large-packages: false
           docker-images: true
           swap-storage: false
-
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
       - name: Install dependencies
         run: |
@@ -98,15 +90,53 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust toolchain for local bridge
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: "rustfmt"
+
+      - name: Install Flutter for local bridge
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: "3.22.3"
+          cache: false
+
+      - name: Generate bridge in this job (no artifact transfer)
+        shell: bash
+        run: |
+          test "$(flutter --version --machine | jq -er .frameworkVersion)" = "3.22.3"
+          cargo install cargo-expand --version 1.0.95 --locked
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features "uuid" --locked
+          # Same bridge recipe as existing bridge.yml, but restore pubspec before app build.
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          pushd flutter && flutter pub get && popd
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+          git restore --source=HEAD -- flutter/pubspec.yaml
+          if git ls-files --error-unmatch flutter/pubspec.lock >/dev/null 2>&1; then
+            git restore --source=HEAD -- flutter/pubspec.lock
+          else
+            rm -f flutter/pubspec.lock
+          fi
+          test -s ./src/bridge_generated.rs
+          test -s ./src/bridge_generated.io.rs
+          test -s ./flutter/lib/generated_bridge.dart
+          test -s ./flutter/lib/generated_bridge.freezed.dart
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+          cache: false
 
       - name: Patch flutter
         run: |
+          test "$(flutter --version --machine | jq -er .frameworkVersion)" = "3.24.5"
           cd $(dirname $(dirname $(which flutter)))
           if [[ "3.24.5" == ${{env.ANDROID_FLUTTER_VERSION}} ]]; then
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
@@ -123,7 +153,7 @@ jobs:
         with:
           vcpkgDirectory: /opt/artifacts/vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
 
       - name: Install vcpkg dependencies
         run: |
@@ -152,23 +182,6 @@ jobs:
             exit 1
           fi
         shell: bash
-
-      - name: Restore bridge files
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bridge-artifact
-          path: ./
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: "rustfmt"
-
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          prefix-key: rustdesk-lib-cache-android # TODO: drop '-android' part after caches are invalidated
-          key: aarch64-linux-android
 
       - name: Build rustdesk lib
         env:
@@ -200,12 +213,6 @@ jobs:
             ;;
           esac
 
-      - name: Upload Rustdesk library to Artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: librustdesk.so.aarch64-linux-android
-          path: ./target/aarch64-linux-android/release/liblibrustdesk.so
-
       - name: Build rustdesk
         shell: bash
         env:
@@ -223,7 +230,7 @@ jobs:
               cp ./target/aarch64-linux-android/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--release" --target-platform android-arm64 --split-per-abi
+              flutter build apk "--release" --target-platform android-arm64 --split-per-abi --build-number 2072
               mv build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ../rustdesk-${{ env.VERSION }}-aarch64.apk
             ;;
             armv7-linux-androideabi)
@@ -276,9 +283,59 @@ jobs:
         env:
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
-      - name: Upload signed APK
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: rustdesk-pad-${{ env.VERSION }}-aarch64-signed
-          path: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
-          if-no-files-found: error
+      - name: Enforce APK artifact size cap
+        shell: bash
+        env:
+          APK_PATH: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
+        run: |
+          test -f "$APK_PATH"
+          bytes=$(stat -c%s "$APK_PATH")
+          test "$bytes" -le $((64 * 1024 * 1024)) || { echo "APK exceeds 64 MiB artifact cap"; exit 1; }
+
+      - name: Attach signed APK to owner-created unpublished draft only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_PATH: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "KGBot88/rustdesk"
+          test "$GITHUB_REF" = "refs/heads/thor-pad-test-20261222"
+          tag="thor-pad-test-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID"
+          asset="rustdesk-pad-2072-arm64-signed.apk"
+          releases="$RUNNER_TEMP/thor-drafts.json"
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp > "$releases"
+          # Exactly one owner-created, empty, unpublished draft for this build. Never create or publish one here.
+          id=$(jq -er --arg tag "$tag" --arg commit "$GITHUB_SHA" '
+            [.[][] | select(.tag_name == $tag and .target_commitish == $commit
+              and .author.login == "KGBot88" and .name == "RustDesk Pad unpublished test"
+              and .draft == true and .published_at == null and (.assets | length) == 0)]
+            | if length == 1 then .[0].id else error("missing, nonempty, or ambiguous exact draft") end
+          ' "$releases")
+          [[ "$id" =~ ^[0-9]+$ ]]
+          verify_private_draft() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/$id" | jq -e --arg tag "$tag" --arg commit "$GITHUB_SHA" '
+              .tag_name == $tag and .target_commitish == $commit and .author.login == "KGBot88"
+              and .name == "RustDesk Pad unpublished test" and .draft == true and .published_at == null
+            ' >/dev/null
+            # An unauthenticated public reader must see neither the draft nor a tag; any other status fails closed.
+            test "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}'               "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id")" = "404"
+            test "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}'               "https://api.github.com/repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")" = "404"
+          }
+          verify_private_draft
+          bytes=$(stat -c%s "$APK_PATH")
+          test "$bytes" -le $((64 * 1024 * 1024))
+          digest=$(sha256sum "$APK_PATH" | cut -d' ' -f1)
+          # Upload only this signed APK, then verify the response and unpublished state. Never retry a partial upload.
+          curl --fail --silent --show-error --request POST             --header "Authorization: Bearer $GH_TOKEN"             --header "Content-Type: application/vnd.android.package-archive"             --data-binary @"$APK_PATH"             "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$asset"             > "$RUNNER_TEMP/thor-asset.json"
+          jq -e --arg asset "$asset" --arg digest "sha256:$digest" --argjson bytes "$bytes" '
+            .name == $asset and .state == "uploaded" and .size == $bytes and .digest == $digest
+          ' "$RUNNER_TEMP/thor-asset.json" >/dev/null
+          verify_private_draft
+          asset_id=$(jq -er '.id' "$RUNNER_TEMP/thor-asset.json")
+          [[ "$asset_id" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id" | jq -e --argjson aid "$asset_id" --arg digest "sha256:$digest" --argjson bytes "$bytes" '
+            (.assets | length) == 1 and .assets[0].id == $aid and .assets[0].size == $bytes and .assets[0].digest == $digest
+          ' >/dev/null
+          test "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$asset_id")" = "404"
+          echo "Verified unpublished draft asset (numeric release ID $id; SHA256 $digest; $bytes bytes)."

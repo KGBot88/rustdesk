@@ -948,6 +948,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final menus = toolbarControls(context, id, gFFI);
 
     final List<PopupMenuEntry<int>> more = [
+      if (_gamepad != null)
+        const PopupMenuItem<int>(
+          value: -1,
+          child: Text('Return to Igloo on this screen (keep connection open)'),
+        ),
       ...mobileActionMenus
           .asMap()
           .entries
@@ -970,10 +975,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         items: more,
         elevation: 8,
       );
-      if (index != null) {
-        if (index < mobileActionMenus.length) {
+      if (index != null && mounted) {
+        if (index == -1 && _gamepad != null) {
+          final opened = await GamepadController.returnToIgloo();
+          if (!opened && mounted) {
+            showToast('Igloo is unavailable on this screen',
+                timeout: const Duration(milliseconds: 1800));
+          }
+        } else if (index >= 0 && index < mobileActionMenus.length) {
           mobileActionMenus[index].onPressed?.call();
-        } else if (index < mobileActionMenus.length + more.length) {
+        } else if (index >= mobileActionMenus.length &&
+            index < mobileActionMenus.length + menus.length) {
           menus[index - mobileActionMenus.length].onPressed?.call();
         }
       }

@@ -75,7 +75,10 @@ class GamepadController {
   int _hatX = 0, _hatY = 0;
   bool _ltAxisDown = false, _rtAxisDown = false;
   bool _l2KeyDown = false, _r2KeyDown = false;
-  bool _leftHeld = false, _rightHeld = false;
+  bool _leftHeld = false, _rightHeld = false, _middleHeld = false;
+  bool _active = false, _focused = false;
+  bool _blockLeftStick = false, _blockRightStick = false;
+  bool _blockLt = false, _blockRt = false, _blockHatX = false, _blockHatY = false;
   bool _precision = false;
   Timer? _bTimer; // B: tap = Undo, hold = Esc
   bool _bFiredEsc = false;
@@ -91,6 +94,9 @@ class GamepadController {
   final Map<int, Timer> _repeat = {};
 
   void start() {
+    if (_active) return;
+    _active = true;
+    _focused = false;
     _channel.setMethodCallHandler(_onCall);
     _channel.invokeMethod('set_mode', mouseMode.value);
     _channel.invokeMethod('set_active', true);
@@ -98,20 +104,35 @@ class GamepadController {
       ..reset()
       ..start();
     _lastTick = Duration.zero;
-    _timer = Timer.periodic(tick, (_) => _onTick());
+    // Wait for actual shaped stick input before starting the 8ms motion timer.
   }
 
   void stop() {
+    _active = false;
+    _focused = false;
     _channel.invokeMethod('set_active', false);
     _channel.setMethodCallHandler(null);
-    _timer?.cancel();
-    _timer = null;
-    _comboTimer?.cancel();
     _releaseAll();
+    _clock.stop();
   }
 
   /// Let go of everything: held clicks, repeating keys, stick state.
-  void _releaseAll() {
+  void _releaseAll({bool preserveCombo = false, bool blockHeldAxes = false}) {
+    if (blockHeldAxes) {
+      _blockLeftStick = _blockLeftStick || _moving(_lx, _ly);
+      _blockRightStick = _blockRightStick || _moving(_rx, _ry);
+      _blockLt = _blockLt || _ltAxisDown;
+      _blockRt = _blockRt || _rtAxisDown;
+      _blockHatX = _blockHatX || _hatX != 0;
+      _blockHatY = _blockHatY || _hatY != 0;
+    }
+    _timer?.cancel();
+    _timer = null;
+    if (!preserveCombo) {
+      _comboTimer?.cancel();
+      _comboTimer = null;
+      _selectDown = _startDown = _bothWereDown = false;
+    }
     _bTimer?.cancel();
     _bTimer = null;
     _yTimer?.cancel();
@@ -122,16 +143,25 @@ class GamepadController {
     _repeat.clear();
     if (_leftHeld) _input.tapUp(MouseButtons.left);
     if (_rightHeld) _input.tapUp(MouseButtons.right);
-    _leftHeld = _rightHeld = false;
+    if (_middleHeld) _input.tapUp(MouseButtons.wheel);
+    _leftHeld = _rightHeld = _middleHeld = false;
     _lx = _ly = _rx = _ry = _lt = _rt = 0;
     _ltAxisDown = _rtAxisDown = _l2KeyDown = _r2KeyDown = false;
     _hatX = _hatY = 0;
     _scrollAccX = _scrollAccY = 0;
   }
 
+  // Android can't report the current held input while another display has focus.
+  // Require a neutral sample for each axis before accepting it in a new epoch.
+  void _requireNeutral() {
+    _blockLeftStick = _blockRightStick = true;
+    _blockLt = _blockRt = _blockHatX = _blockHatY = true;
+  }
+
   /// Turn controller-mouse mode on or off (toolbar button or Select+Start held).
-  void setMouseMode(bool on) {
-    if (!on) _releaseAll();
+  void setMouseMode(bool on, {bool preserveCombo = false}) {
+    if (!on) _releaseAll(preserveCombo: preserveCombo, blockHeldAxes: true);
+    if (on && !mouseMode.value) _requireNeutral();
     mouseMode.value = on;
     bind.setLocalFlutterOption(k: _kOptMouseMode, v: on ? 'Y' : 'N');
     _channel.invokeMethod('set_mode', on);
@@ -143,6 +173,17 @@ class GamepadController {
 
   /// Ask Android directly to show the soft keyboard.
   static void forceShowIme() => _channel.invokeMethod('force_ime');
+
+  /// Explicit local menu action. Remote connection is deliberately left open.
+  static Future<bool> returnToIgloo() async {
+    try {
+      return await _channel.invokeMethod<bool>('return_igloo') == true;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
 
   /// The part of the canvas that isn't covered by the toolbar / status bar
   /// (set by the remote page). Used by [fitScreen].
@@ -156,7 +197,8 @@ class GamepadController {
       if (_selectDown && _startDown && !_bothWereDown) {
         _bothWereDown = true;
         _comboTimer?.cancel();
-        _comboTimer = Timer(comboHold, toggleMouseMode);
+        _comboTimer = Timer(comboHold,
+            () => setMouseMode(!mouseMode.value, preserveCombo: true));
       }
       return;
     }
@@ -175,20 +217,43 @@ class GamepadController {
   }
 
   Future<dynamic> _onCall(MethodCall call) async {
+    if (!_active) return null;
     switch (call.method) {
+      case 'focus':
+        final focused = call.arguments == true;
+        if (!focused) _releaseAll(blockHeldAxes: true);
+        if (focused && !_focused) _requireNeutral();
+        _focused = focused;
+        break;
+      case 'cancel':
+        _releaseAll(blockHeldAxes: true);
+        _requireNeutral();
+        break;
       case 'axes':
-        if (!mouseMode.value) break;
+        if (!_focused || !mouseMode.value) break;
         final v = (call.arguments as List).cast<num>();
-        _lx = v[0].toDouble();
-        _ly = v[1].toDouble();
-        _rx = v[2].toDouble();
-        _ry = v[3].toDouble();
-        _lt = v[4].toDouble();
-        _rt = v[5].toDouble();
+        final lx = v[0].toDouble(), ly = v[1].toDouble();
+        final rx = v[2].toDouble(), ry = v[3].toDouble();
+        final lt = v[4].toDouble(), rt = v[5].toDouble();
+        final hx = v[6].round(), hy = v[7].round();
+        if (!_moving(lx, ly)) _blockLeftStick = false;
+        if (!_moving(rx, ry)) _blockRightStick = false;
+        if (lt < triggerUp) _blockLt = false;
+        if (rt < triggerUp) _blockRt = false;
+        if (hx == 0) _blockHatX = false;
+        if (hy == 0) _blockHatY = false;
+        _lx = _blockLeftStick ? 0 : lx;
+        _ly = _blockLeftStick ? 0 : ly;
+        _rx = _blockRightStick ? 0 : rx;
+        _ry = _blockRightStick ? 0 : ry;
+        _lt = _blockLt ? 0 : lt;
+        _rt = _blockRt ? 0 : rt;
         _onTriggers();
-        _onHat(v[6].round(), v[7].round());
+        _onHat(_blockHatX ? 0 : hx, _blockHatY ? 0 : hy);
+        _refreshMotionTimer();
         break;
       case 'key':
+        if (!_focused) break;
         final m = call.arguments as Map;
         _onKey(m['code'] as int, m['down'] as bool);
         break;
@@ -207,7 +272,29 @@ class GamepadController {
     return Point(x / mag * shaped, y / mag * shaped);
   }
 
+  static bool _moving(double x, double y) =>
+      x * x + y * y > stickDeadzone * stickDeadzone;
+
+  void _refreshMotionTimer() {
+    final moving = _active && _focused && mouseMode.value &&
+        (_moving(_lx, _ly) || _moving(_rx, _ry));
+    if (!moving) {
+      _timer?.cancel();
+      _timer = null;
+      _scrollAccX = _scrollAccY = 0;
+      return;
+    }
+    if (_timer == null) {
+      _lastTick = _clock.elapsed;
+      _timer = Timer.periodic(tick, (_) => _onTick());
+    }
+  }
+
   void _onTick() {
+    if (!_active || !_focused || !mouseMode.value) {
+      _refreshMotionTimer();
+      return;
+    }
     final now = _clock.elapsed;
     final dt = (now - _lastTick).inMicroseconds / 1e6;
     _lastTick = now;
@@ -363,7 +450,10 @@ class GamepadController {
         _cycleMonitor(1);
         break;
       case _K.l3:
-        _input.tapDown(MouseButtons.wheel);
+        if (!_middleHeld) {
+          _middleHeld = true;
+          _input.tapDown(MouseButtons.wheel);
+        }
         break;
       case _K.r3:
         _precision = !_precision;
@@ -392,7 +482,10 @@ class GamepadController {
         _syncButtons();
         break;
       case _K.l3:
-        _input.tapUp(MouseButtons.wheel);
+        if (_middleHeld) {
+          _middleHeld = false;
+          _input.tapUp(MouseButtons.wheel);
+        }
         break;
       case _K.b:
         if (_bTimer != null && !_bFiredEsc) {

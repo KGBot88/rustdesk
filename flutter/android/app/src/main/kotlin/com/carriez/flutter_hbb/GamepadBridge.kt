@@ -40,7 +40,19 @@ object GamepadBridge {
     /** Force the soft keyboard to show (Dart "force_ime"), set by MainActivity. */
     var onForceIme: (() -> Unit)? = null
 
+    /** Explicit local-only menu action, never a remote controller mapping. */
+    var onReturnIgloo: (() -> Boolean)? = null
+
     private val last = FloatArray(8)
+    private var lastValid = false
+    private var focused = false
+
+    fun setForeground(value: Boolean) {
+        if (focused == value) return
+        focused = value
+        lastValid = false
+        if (active) channel?.invokeMethod("focus", focused)
+    }
     private val loggedDevices = HashSet<Int>()
 
     fun attach(ch: MethodChannel) {
@@ -49,7 +61,7 @@ object GamepadBridge {
             when (call.method) {
                 "set_mode" -> {
                     mappingOn = call.arguments as? Boolean ?: true
-                    last.fill(0f)
+                    lastValid = false
                     Log.i(TAG, "mappingOn=$mappingOn")
                     result.success(true)
                 }
@@ -57,9 +69,13 @@ object GamepadBridge {
                     onForceIme?.invoke()
                     result.success(true)
                 }
+                "return_igloo" -> {
+                    result.success(active && focused && onReturnIgloo?.invoke() == true)
+                }
                 "set_active" -> {
                     active = call.arguments as? Boolean ?: false
-                    last.fill(0f)
+                    lastValid = false
+                    if (active) channel?.invokeMethod("focus", focused)
                     Log.i(TAG, "active=$active")
                     result.success(true)
                 }
@@ -86,7 +102,7 @@ object GamepadBridge {
 
     /** Returns true when the event was consumed. */
     fun onMotion(ev: MotionEvent): Boolean {
-        if (!active) return false
+        if (!active || !focused) return false
         if ((ev.source and InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK) return false
         if (ev.actionMasked != MotionEvent.ACTION_MOVE) return false
         val dev = ev.device ?: return false
@@ -105,12 +121,13 @@ object GamepadBridge {
             ev.getAxisValue(MotionEvent.AXIS_HAT_X),
             ev.getAxisValue(MotionEvent.AXIS_HAT_Y),
         )
-        var changed = false
+        var changed = !lastValid
         for (i in v.indices) {
             if (abs(v[i] - last[i]) > 0.004f) changed = true
         }
         if (changed) {
             System.arraycopy(v, 0, last, 0, v.size)
+            lastValid = true
             channel?.invokeMethod("axes", v.map { it.toDouble() })
         }
         return true
@@ -118,7 +135,7 @@ object GamepadBridge {
 
     /** Returns true when the event was consumed. */
     fun onKey(ev: KeyEvent): Boolean {
-        if (!active) return false
+        if (!active || !focused) return false
         val dev = ev.device
         if (!isPadDevice(dev)) return false
         when (ev.keyCode) {
@@ -139,6 +156,11 @@ object GamepadBridge {
                 }
                 else -> true
             }
+        }
+        if (ev.isCanceled) {
+            lastValid = false
+            channel?.invokeMethod("cancel", null)
+            return true
         }
         if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount > 0) return true // Dart does its own repeat
         if (ev.action != KeyEvent.ACTION_DOWN && ev.action != KeyEvent.ACTION_UP) return true

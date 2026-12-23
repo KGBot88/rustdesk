@@ -10,6 +10,8 @@ package com.carriez.flutter_hbb
 import ffi.FFI
 
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -19,6 +21,7 @@ import android.os.Bundle
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import android.view.Display
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -98,6 +101,7 @@ class MainActivity : FlutterActivity() {
         // rustdesk-controller: gamepad -> remote mouse/keys
         GamepadBridge.attach(MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rd_gamepad"))
         GamepadBridge.onBack = { onBackPressed() }
+        GamepadBridge.onReturnIgloo = { returnToIglooOnCurrentScreen() }
         GamepadBridge.onForceIme = {
             // Pad Y: make sure the on-screen keyboard really shows (the Thor puts it on the bottom screen).
             window.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
@@ -113,8 +117,51 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // Local return action accepts no URL, package, secrets or remote data.
+    // Never fall back to a different display or disconnect the existing peer.
+    private fun returnToIglooOnCurrentScreen(): Boolean {
+        if (Build.VERSION.SDK_INT < 30 || !gamepadResumed || !gamepadTopResumed || !hasWindowFocus()) return false
+        if (!Build.MANUFACTURER.trim().equals("ayn", ignoreCase = true)) return false
+        if (Build.MODEL.trim().lowercase(java.util.Locale.ROOT) !in setOf("ayn thor", "thor", "ayn thor max")) return false
+        val screen = display ?: return false
+        if (!screen.isValid || screen.state != Display.STATE_ON) return false
+        val top = screen.displayId == Display.DEFAULT_DISPLAY
+        if (!top && screen.name != "Screen-2") return false
+        if (!top && (screen.flags and Display.FLAG_PRIVATE) != 0) return false
+        val launch = Intent(if (top) "local.igloo.thor.OPEN_ON_TOP" else Intent.ACTION_MAIN)
+            .setComponent(ComponentName("local.igloo.thor", "local.igloo.thor.LauncherActivity"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // Query exact exported launcher only; the Igloo launcher enforces lower-first itself.
+        val resolved = packageManager.resolveActivity(launch, 0)?.activityInfo ?: return false
+        if (!resolved.exported || resolved.packageName != "local.igloo.thor" ||
+            resolved.name != "local.igloo.thor.LauncherActivity") return false
+        val manager = getSystemService(ActivityManager::class.java) ?: return false
+        return try {
+            if (!manager.isActivityStartAllowedOnDisplay(this, screen.displayId, launch)) false
+            else {
+                startActivity(launch, ActivityOptions.makeBasic().setLaunchDisplayId(screen.displayId).toBundle())
+                true
+            }
+        } catch (_: RuntimeException) { false }
+    }
+
+    private var gamepadResumed = false
+    private var gamepadTopResumed = Build.VERSION.SDK_INT < 29
+
+    private fun updateGamepadForeground() {
+        GamepadBridge.setForeground(gamepadResumed && gamepadTopResumed && hasWindowFocus())
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        gamepadTopResumed = isTopResumedActivity
+        updateGamepadForeground()
+    }
+
     override fun onResume() {
         super.onResume()
+        gamepadResumed = true
+        updateGamepadForeground()
         val inputPer = InputService.isOpen
         activity.runOnUiThread {
             flutterMethodChannel?.invokeMethod(
@@ -122,6 +169,18 @@ class MainActivity : FlutterActivity() {
                 mapOf("name" to "input", "value" to inputPer.toString())
             )
         }
+    }
+
+    override fun onPause() {
+        gamepadResumed = false
+        if (Build.VERSION.SDK_INT >= 29) gamepadTopResumed = false
+        GamepadBridge.setForeground(false)
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        GamepadBridge.setForeground(gamepadResumed && gamepadTopResumed && hasFocus)
     }
 
     // rustdesk-controller: wrap the Flutter view so gamepad buttons beat the soft keyboard.
